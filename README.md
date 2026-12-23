@@ -17,6 +17,18 @@ An energy analytics consultancy needs a reproducible pipeline to answer weekly a
 
 This project ingests hourly data into a PostgreSQL star schema and answers those questions with clean, defensible SQL.
 
+## How it works
+
+```mermaid
+flowchart TD
+    eia["EIA API<br/>live data, optional key"] --> etl["src/etl.py"]
+    sample["Sample data"] --> etl
+    etl --> star[("PostgreSQL star schema<br/>demand, prices, fuel mix")]
+    star --> queries["SQL queries<br/>trends, spikes, shares"]
+    star --> checks["Tests<br/>counts, constraints, repeat runs"]
+    queries --> answers["Answers for the weekly report"]
+```
+
 ## Tech Stack
 
 - Python 3.11+ with pandas, SQLAlchemy 2.x, psycopg2-binary
