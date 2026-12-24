@@ -3,7 +3,7 @@ Idempotent ETL pipeline for the Energy Demand & Price Analytics Warehouse.
 
 Pipeline steps:
 1. Load the bundled sample CSV (deterministic fallback).
-2. If EIA_API_KEY is set, overlay live EIA demand/generation/price data.
+2. If EIA_API_KEY is set, overlay live EIA demand/generation data.
 3. Clean, validate, and clip outliers.
 4. Build a complete dim_time calendar.
 5. Upsert dimensions and facts with ON CONFLICT DO UPDATE (idempotent + self-correcting).
@@ -22,7 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from db import get_engine
-from eia_client import fetch_hourly_demand, fetch_hourly_generation, fetch_hourly_price
+from eia_client import fetch_hourly_demand, fetch_hourly_generation
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -90,6 +90,7 @@ def _overlay_eia(
         # Demand overlay
         logger.info("Fetching EIA demand for %s", region)
         demand = fetch_hourly_demand(region, start, end)
+        logger.info("%s: %d live demand hours", region, len(demand))
         if not demand.empty:
             df = df.merge(
                 demand.rename(columns={"demand_mw": "demand_mw_eia"}),
@@ -99,21 +100,10 @@ def _overlay_eia(
             df["demand_mw"] = df["demand_mw_eia"].fillna(df["demand_mw"])
             df = df.drop(columns=["demand_mw_eia"])
 
-        # Price overlay
-        logger.info("Fetching EIA price for %s", region)
-        price = fetch_hourly_price(region, start, end)
-        if not price.empty:
-            df = df.merge(
-                price.rename(columns={"price_musd_mwh": "price_musd_mwh_eia"}),
-                on=["timestamp", "region_code"],
-                how="left",
-            )
-            df["price_musd_mwh"] = df["price_musd_mwh_eia"].fillna(df["price_musd_mwh"])
-            df = df.drop(columns=["price_musd_mwh_eia"])
-
         # Generation overlay: replace only fuels that EIA returns.
         logger.info("Fetching EIA generation for %s", region)
         gen = fetch_hourly_generation(region, start, end)
+        logger.info("%s: %d live generation rows", region, len(gen))
         if not gen.empty:
             df = df.merge(
                 gen.rename(columns={"generation_mwh": "generation_mwh_eia"}),
@@ -123,6 +113,7 @@ def _overlay_eia(
             df["generation_mwh"] = df["generation_mwh_eia"].fillna(df["generation_mwh"])
             df = df.drop(columns=["generation_mwh_eia"])
 
+    logger.warning("EIA has no hourly prices. All prices are still generated sample values.")
     return df
 
 
@@ -156,11 +147,14 @@ def clean_and_validate(df: pd.DataFrame) -> pd.DataFrame:
     df = df[df["generation_mwh"] >= 0]
     df = df[(df["share_percent"] >= 0) & (df["share_percent"] <= 100)]
 
-    # Clip extreme outliers while preserving the structure of real spikes.
-    demand_cap = df["demand_mw"].quantile(DEMAND_QUANTILE_UPPER)
-    price_cap = df["price_musd_mwh"].quantile(PRICE_QUANTILE_UPPER)
-    df["demand_mw"] = df["demand_mw"].clip(upper=float(demand_cap))
-    df["price_musd_mwh"] = df["price_musd_mwh"].clip(upper=float(price_cap))
+    # Clip extreme outliers while preserving the structure of real spikes. Every region has
+    # its own cap: one cap for all would only cut the peaks of the largest region.
+    for col, quantile in (
+        ("demand_mw", DEMAND_QUANTILE_UPPER),
+        ("price_musd_mwh", PRICE_QUANTILE_UPPER),
+    ):
+        caps = df.groupby("region_code")[col].quantile(quantile)
+        df[col] = df[col].clip(upper=df["region_code"].map(caps))
 
     return df.reset_index(drop=True)
 

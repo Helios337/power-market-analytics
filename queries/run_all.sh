@@ -14,7 +14,8 @@ for query_file in queries/q01_running_total.sql \
                   queries/q02_lag_pct_change.sql \
                   queries/q03_top_regions.sql \
                   queries/q04_fuel_mix_pivot.sql \
-                  queries/q05_moving_average.sql; do
+                  queries/q05_moving_average.sql \
+                  queries/q06_price_spikes.sql; do
     name=$(basename "${query_file}" .sql)
     out="${OUTPUT_DIR}/${name}.txt"
     echo "Running ${query_file} ..."

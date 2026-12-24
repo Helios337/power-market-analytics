@@ -12,7 +12,7 @@ Built for a Data Analyst interview portfolio, it demonstrates:
 
 An energy analytics consultancy needs a reproducible pipeline to answer weekly analyst questions:
 - Is electricity demand trending?
-- Where are prices spiking and why?
+- Where are prices spiking, and what was different in those hours?
 - What does the fuel mix look like across markets?
 
 This project ingests hourly data into a PostgreSQL star schema and answers those questions with clean, defensible SQL.
@@ -31,16 +31,19 @@ flowchart TD
 
 ## Tech Stack
 
-- Python 3.11+ with pandas, SQLAlchemy 2.x, psycopg2-binary
+- Python 3.12+ with pandas, SQLAlchemy 2.x, psycopg2-binary
 - PostgreSQL 16 via Docker
 - Docker Compose
 - GitHub Actions CI
 
 ## Data Source
 
-The pipeline prefers live data from the EIA Open Data API v2.
-If `EIA_API_KEY` is not set, it falls back to the bundled deterministic sample CSV at `data/sample_energy.csv`.
-This guarantees the pipeline runs in CI and on any machine without registration.
+Without a key, the pipeline loads the bundled sample at `data/sample_energy.csv`, so it runs in CI and on any machine without registration.
+The sample is **generated, not measured**: `src/generate_sample.py` builds hourly demand, prices and fuel mix for five regions from January to March 2024.
+Each region has its own size, price level and fuel mix, with the lowest demand at 05:00 and the highest at 19:00 local time.
+
+With `EIA_API_KEY` set, live demand and generation from the EIA Open Data API v2 replace the sample values for the same hours.
+The API has no hourly wholesale prices, so prices always come from the sample.
 
 ## Schema
 
@@ -110,6 +113,7 @@ power-market-analytics/
 │   ├── q03_top_regions.sql
 │   ├── q04_fuel_mix_pivot.sql
 │   ├── q05_moving_average.sql
+│   ├── q06_price_spikes.sql
 │   └── run_all.sh
 ├── analysis/
 │   ├── impact_summary.py
@@ -195,7 +199,8 @@ FROM fact_energy_demand fed
 JOIN dim_time dt ON dt.time_id = fed.time_id
 JOIN dim_region dr ON dr.region_id = fed.region_id
 ORDER BY dr.region_code, dt.ts
-LIMIT 20;```
+LIMIT 20;
+```
 
 ### 2. Hour-over-hour price percentage change
 
@@ -226,10 +231,12 @@ SELECT
     , 2) AS price_pct_change
 FROM price_lag
 ORDER BY region_code, ts
-LIMIT 20;```
+LIMIT 20;
+```
 
 ### 3. Top-3 regions by average peak-hour demand per quarter
 
+Peak hours are 17:00-21:00 on the clock of each region.
 See `queries/q03_top_regions.sql`:
 
 ```sql
@@ -243,7 +250,7 @@ WITH peak_hour_demand AS (
     FROM fact_energy_demand fed
     JOIN dim_time dt ON dt.time_id = fed.time_id
     JOIN dim_region dr ON dr.region_id = fed.region_id
-    WHERE dt.hour BETWEEN 17 AND 21
+    WHERE EXTRACT(HOUR FROM dt.ts AT TIME ZONE dr.timezone) BETWEEN 17 AND 21
 ),
 avg_peak AS (
     SELECT
@@ -271,7 +278,8 @@ SELECT
     rnk
 FROM ranked
 WHERE rnk <= 3
-ORDER BY year, quarter, rnk;```
+ORDER BY year, quarter, rnk;
+```
 
 ### 4. Fuel mix pivot by region and quarter
 
@@ -311,7 +319,8 @@ SELECT
         / NULLIF(SUM(generation_mwh), 0), 2) AS other_pct
 FROM regional_quarterly_generation
 GROUP BY region_code, year, quarter
-ORDER BY region_code, year, quarter;```
+ORDER BY region_code, year, quarter;
+```
 
 ### 5. 24-hour moving average of demand
 
@@ -340,15 +349,66 @@ SELECT
 FROM ma
 WHERE ts >= (SELECT MIN(ts) FROM dim_time) + INTERVAL '23 hours'
 ORDER BY region_code, ts
-LIMIT 20;```
+LIMIT 20;
+```
+
+### 6. Price spikes and what was different
+
+A spike is a price of at least three times the usual price of that region at that hour of the day.
+The last two columns show whether demand was higher or wind weaker than usual.
+See `queries/q06_price_spikes.sql`:
+
+```sql
+WITH hourly AS (
+    SELECT
+        fed.region_id,
+        dr.region_code,
+        dt.ts AT TIME ZONE dr.timezone AS local_time,
+        EXTRACT(HOUR FROM dt.ts AT TIME ZONE dr.timezone)::int AS local_hour,
+        fed.demand_mw,
+        fed.price_musd_mwh,
+        wind.share_percent AS wind_share
+    FROM fact_energy_demand fed
+    JOIN dim_time dt ON dt.time_id = fed.time_id
+    JOIN dim_region dr ON dr.region_id = fed.region_id
+    LEFT JOIN fact_generation_mix wind
+        ON wind.time_id = fed.time_id
+        AND wind.region_id = fed.region_id
+        AND wind.fuel_id = (SELECT fuel_id FROM dim_fuel WHERE fuel_type = 'Wind')
+),
+usual AS (
+    SELECT
+        region_id,
+        local_hour,
+        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY price_musd_mwh) AS price,
+        AVG(demand_mw) AS demand,
+        AVG(wind_share) AS wind_share
+    FROM hourly
+    GROUP BY region_id, local_hour
+)
+SELECT
+    h.region_code,
+    h.local_time,
+    ROUND(h.price_musd_mwh::numeric, 2) AS price_musd_mwh,
+    ROUND(u.price::numeric, 2) AS usual_price,
+    ROUND((h.price_musd_mwh / u.price)::numeric, 1) AS times_usual,
+    ROUND((100.0 * (h.demand_mw / u.demand - 1))::numeric, 1) AS demand_vs_usual_pct,
+    ROUND((h.wind_share - u.wind_share)::numeric, 1) AS wind_vs_usual_points
+FROM hourly h
+JOIN usual u ON u.region_id = h.region_id AND u.local_hour = h.local_hour
+WHERE u.price > 0 AND h.price_musd_mwh >= 3 * u.price
+ORDER BY h.price_musd_mwh / u.price DESC, h.region_code, h.local_time
+LIMIT 20;
+```
 
 ## Key Finding
 
 ```text
-[FINDING 1] ERCOT peak-hour prices (17:00-21:00 UTC) averaged $46.07/MWh vs off-peak (00:00-06:00 UTC) $41.02/MWh -- a 12.3% premium.
+[FINDING 1] ERCOT peak-hour prices (17:00-21:00 local time) averaged $45.85/MWh vs off-peak (00:00-06:00) $41.71/MWh -- a 9.9% premium.
 ```
 
-This quantifies the scarcity premium during high-demand evening hours in Texas and is a defensible talking point in an analyst interview.
+The premium follows the higher demand of the early evening.
+It describes the generated sample, not the real Texas market.
 
 ## Real Query Outputs
 
@@ -359,12 +419,12 @@ Captured from a clean `make clean && make up && make seed && make verify` run.
 ```text
  region_code |           ts           | demand_mw | cumulative_demand_mw
 -------------+------------------------+-----------+----------------------
- CISO        | 2024-01-01 00:00:00+00 |  36152.99 |             36152.99
- CISO        | 2024-01-01 01:00:00+00 |  32809.29 |             68962.28
- CISO        | 2024-01-01 02:00:00+00 |  30689.25 |             99651.53
- CISO        | 2024-01-01 03:00:00+00 |  29574.22 |            129225.75
- CISO        | 2024-01-01 04:00:00+00 |  27843.02 |            157068.77
- CISO        | 2024-01-01 05:00:00+00 |  28120.61 |            185189.38
+ CISO        | 2024-01-01 00:00:00+00 |  43792.13 |             43792.13
+ CISO        | 2024-01-01 01:00:00+00 |  44070.03 |             87862.16
+ CISO        | 2024-01-01 02:00:00+00 |  44965.94 |            132828.10
+ CISO        | 2024-01-01 03:00:00+00 |  46156.85 |            178984.95
+ CISO        | 2024-01-01 04:00:00+00 |  44651.85 |            223636.80
+ CISO        | 2024-01-01 05:00:00+00 |  44257.06 |            267893.86
 ```
 
 ### Q2 - Hour-over-hour price percentage change (excerpt)
@@ -372,9 +432,9 @@ Captured from a clean `make clean && make up && make seed && make verify` run.
 ```text
  region_code |           ts           | price_musd_mwh | prev_price_musd_mwh | price_pct_change
 -------------+------------------------+----------------+---------------------+------------------
- CISO        | 2024-01-01 00:00:00+00 |          32.07 |               32.07 |             0.00
- CISO        | 2024-01-01 01:00:00+00 |          43.06 |               32.07 |            34.27
- CISO        | 2024-01-01 02:00:00+00 |          16.60 |               43.06 |           -61.44
+ CISO        | 2024-01-01 00:00:00+00 |          33.85 |               33.85 |             0.00
+ CISO        | 2024-01-01 01:00:00+00 |          45.23 |               33.85 |            33.60
+ CISO        | 2024-01-01 02:00:00+00 |          20.01 |               45.23 |           -55.77
 ```
 
 ### Q3 - Top-3 regions by average peak-hour demand per quarter
@@ -382,9 +442,9 @@ Captured from a clean `make clean && make up && make seed && make verify` run.
 ```text
  year | quarter | region_code | avg_peak_demand_mw | rnk
 ------+---------+-------------+--------------------+-----
- 2024 |       1 | PJM         |          135791.25 |   1
- 2024 |       1 | MISO        |           84272.60 |   2
- 2024 |       1 | ERCO        |           70062.67 |   3
+ 2024 |       1 | PJM         |          139695.82 |   1
+ 2024 |       1 | MISO        |           86375.30 |   2
+ 2024 |       1 | ERCO        |           71868.48 |   3
 ```
 
 ### Q4 - Fuel mix pivot by region and quarter
@@ -392,11 +452,11 @@ Captured from a clean `make clean && make up && make seed && make verify` run.
 ```text
  region_code | year | quarter | total_generation_mwh | coal_pct | natural_gas_pct | nuclear_pct | hydro_pct | wind_pct | solar_pct | other_pct
 -------------+------+---------+----------------------+----------+-----------------+-------------+-----------+----------+-----------+-----------
- CISO        | 2024 |       1 |          84090709.51 |     3.39 |           35.45 |       10.41 |     15.38 |    13.76 |      7.77 |     13.84
- ERCO        | 2024 |       1 |         125651109.97 |    12.32 |           45.23 |        8.43 |      2.00 |    25.83 |      3.01 |      3.17
- MISO        | 2024 |       1 |         151042650.95 |    21.99 |           37.56 |       10.26 |      4.86 |    20.09 |      1.13 |      4.12
- NYIS        | 2024 |       1 |          50371911.00 |     4.03 |           35.78 |       18.58 |     19.63 |    10.18 |      1.50 |     10.30
- PJM         | 2024 |       1 |         243965661.58 |    18.02 |           39.84 |       20.57 |      3.91 |    12.06 |      1.50 |      4.09
+ CISO        | 2024 |       1 |          84108364.47 |     3.40 |           35.60 |       10.45 |     15.44 |    13.83 |      7.38 |     13.90
+ ERCO        | 2024 |       1 |         125676609.86 |    12.34 |           45.27 |        8.45 |      2.00 |    25.89 |      2.87 |      3.17
+ MISO        | 2024 |       1 |         151041004.28 |    22.02 |           37.59 |       10.27 |      4.87 |    20.07 |      1.07 |      4.12
+ NYIS        | 2024 |       1 |          50417511.95 |     4.03 |           35.82 |       18.59 |     19.63 |    10.19 |      1.43 |     10.31
+ PJM         | 2024 |       1 |         244015743.28 |    18.03 |           39.87 |       20.59 |      3.91 |    12.07 |      1.42 |      4.10
 ```
 
 ### Q5 - 24-hour moving average of demand (excerpt)
@@ -404,12 +464,27 @@ Captured from a clean `make clean && make up && make seed && make verify` run.
 ```text
  region_code |           ts           | demand_mw | demand_ma_24h
 -------------+------------------------+-----------+---------------
- CISO        | 2024-01-01 23:00:00+00 |  38205.55 |      39107.14
- CISO        | 2024-01-02 00:00:00+00 |  35603.16 |      39084.23
- CISO        | 2024-01-02 01:00:00+00 |  32999.19 |      39092.14
- CISO        | 2024-01-02 02:00:00+00 |  30947.67 |      39102.91
- CISO        | 2024-01-02 03:00:00+00 |  28420.80 |      39054.85
+ CISO        | 2024-01-01 23:00:00+00 |  44924.22 |      37774.74
+ CISO        | 2024-01-02 00:00:00+00 |  46876.22 |      37903.25
+ CISO        | 2024-01-02 01:00:00+00 |  48179.47 |      38074.47
+ CISO        | 2024-01-02 02:00:00+00 |  49287.59 |      38254.54
+ CISO        | 2024-01-02 03:00:00+00 |  48213.80 |      38340.25
 ```
+
+### Q6 - Price spikes (excerpt)
+
+```text
+ region_code |     local_time      | price_musd_mwh | usual_price | times_usual | demand_vs_usual_pct | wind_vs_usual_points
+-------------+---------------------+----------------+-------------+-------------+---------------------+----------------------
+ PJM         | 2024-02-03 12:00:00 |         295.99 |       33.18 |         8.9 |                -3.2 |                  2.2
+ MISO        | 2024-03-06 00:00:00 |         244.92 |       29.98 |         8.2 |                -7.8 |                 -1.5
+ PJM         | 2024-01-27 14:00:00 |         295.99 |       37.51 |         7.9 |                -6.0 |                 -0.4
+ CISO        | 2024-02-15 00:00:00 |         346.48 |       44.46 |         7.8 |                -1.3 |                  5.5
+ MISO        | 2024-01-29 04:00:00 |         233.89 |       30.09 |         7.8 |                 8.5 |                -13.2
+ PJM         | 2024-02-17 15:00:00 |         295.99 |       38.25 |         7.7 |                -7.0 |                  0.8
+```
+
+Demand and wind show no pattern in these hours, because the generator puts its spikes at random hours.
 
 ## CI
 
@@ -418,11 +493,12 @@ GitHub Actions runs on every push:
 2. Lints with Ruff and type-checks `src/` with mypy.
 3. Applies `src/schema.sql`.
 4. Runs `src/etl.py`.
-5. Executes all five queries via `queries/run_all.sh`.
+5. Executes all six queries via `queries/run_all.sh`.
 6. Runs the test suite with `pytest tests/ -v` to verify counts, constraints,
-   idempotency, and the ETL's pure transforms (shares, calendar, cleaning,
-   EIA overlay).
+   idempotency, the peak-hour and price-spike queries against a separate
+   calculation in pandas, and the ETL's pure transforms (shares, calendar,
+   cleaning, EIA overlay).
 
 ## License
 
-This project is provided as a portfolio demonstration.
+MIT, see [LICENSE](LICENSE).
