@@ -1,5 +1,5 @@
 # Runtime dependencies - pinned for reproducible builds.
-numpy==2.5.4
+numpy==2.4.6
 pandas==3.1.0
 psycopg2-binary==2.9.13
 python-dotenv==1.2.4
