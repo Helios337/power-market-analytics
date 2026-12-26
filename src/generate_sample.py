@@ -4,7 +4,7 @@ Deterministic synthetic sample data generator.
 Produces a long-format CSV at data/sample_energy.csv representing hourly demand,
 price, and generation mix for five U.S. balancing authorities over a fixed 90-day
 window (2024-01-01 through 2024-03-30 UTC). The data is physically plausible:
-- Diurnal and weekly demand patterns
+- Diurnal and weekly demand patterns, on the local clock of each region
 - Region-specific fuel mixes (e.g., CAISO solar, MISO wind, PJM gas)
 - Price spikes correlated with scarcity hours
 - Generation sums to ~100% share within each region-hour
@@ -14,7 +14,6 @@ Run directly:  python src/generate_sample.py
 from __future__ import annotations
 
 from pathlib import Path
-
 from typing import Any
 
 import numpy as np
@@ -28,6 +27,7 @@ FUEL_TYPES = ["Coal", "Natural Gas", "Nuclear", "Hydro", "Wind", "Solar", "Other
 REGIONS: dict[str, dict[str, Any]] = {
     "ERCO": {
         "name": "ERCOT",
+        "timezone": "America/Chicago",
         "peak_mw": 75_000,
         "base_price": 38.0,
         "price_volatility": 22.0,
@@ -36,6 +36,7 @@ REGIONS: dict[str, dict[str, Any]] = {
     },
     "PJM": {
         "name": "PJM",
+        "timezone": "America/New_York",
         "peak_mw": 145_000,
         "base_price": 34.0,
         "price_volatility": 12.0,
@@ -44,6 +45,7 @@ REGIONS: dict[str, dict[str, Any]] = {
     },
     "CISO": {
         "name": "CAISO",
+        "timezone": "America/Los_Angeles",
         "peak_mw": 50_000,
         "base_price": 46.0,
         "price_volatility": 16.0,
@@ -52,6 +54,7 @@ REGIONS: dict[str, dict[str, Any]] = {
     },
     "MISO": {
         "name": "MISO",
+        "timezone": "America/Chicago",
         "peak_mw": 90_000,
         "base_price": 31.0,
         "price_volatility": 10.0,
@@ -60,6 +63,7 @@ REGIONS: dict[str, dict[str, Any]] = {
     },
     "NYIS": {
         "name": "NYISO",
+        "timezone": "America/New_York",
         "peak_mw": 30_000,
         "base_price": 52.0,
         "price_volatility": 14.0,
@@ -74,14 +78,16 @@ HOURS = int((END - START).total_seconds() // 3600) + 1
 
 
 def _diurnal_factor(hours: np.ndarray) -> np.ndarray:
-    """Peak around 19:00, trough around 05:00."""
-    rad = 2 * np.pi * (hours - 5) / 24
-    return 0.78 + 0.22 * np.sin(rad - np.pi / 2)
+    """Trough at 05:00, slow rise to the peak at 19:00."""
+    since_trough = (hours - 5) % 24
+    rising = since_trough <= 14
+    phase = np.where(rising, since_trough / 14, 1 + (since_trough - 14) / 10)
+    return 0.78 - 0.22 * np.cos(np.pi * phase)
 
 
 def _weekly_factor(dates: pd.DatetimeIndex) -> np.ndarray:
     """Weekdays higher than weekends."""
-    dow = dates.dayofweek  # 0=Mon, 6=Sun
+    dow = dates.day_of_week  # 0=Mon, 6=Sun
     return np.where(dow < 5, 1.0, 0.92)
 
 
@@ -94,11 +100,12 @@ def _solar_shape(hours: np.ndarray) -> np.ndarray:
 def _build_region_data(code: str, rng: np.random.Generator) -> pd.DataFrame:
     cfg = REGIONS[code]
     timestamps = pd.date_range(START, periods=HOURS, freq="h", tz="UTC")
-    hours = timestamps.hour.values.astype(float)
+    local = timestamps.tz_convert(cfg["timezone"])
+    hours = local.hour.values.astype(float)
     days = (timestamps - START).days.values.astype(float)
 
     diurnal = _diurnal_factor(hours)
-    weekly = _weekly_factor(timestamps)
+    weekly = _weekly_factor(local)
     seasonal = 1.0 + 0.03 * np.sin(2 * np.pi * days / 90)
     ar_noise = np.zeros(HOURS)
     for t in range(1, HOURS):

@@ -1,5 +1,5 @@
--- Purpose: Rank regions by their average peak-hour (17:00-21:00 UTC) demand per quarter
--- and surface the top 3 regions in each quarter.
+-- Purpose: Rank regions by their average peak-hour demand per quarter and surface the
+-- top 3 regions in each quarter. Peak hours are 17:00-21:00 on the clock of each region.
 
 WITH peak_hour_demand AS (
     SELECT
@@ -11,7 +11,7 @@ WITH peak_hour_demand AS (
     FROM fact_energy_demand fed
     JOIN dim_time dt ON dt.time_id = fed.time_id
     JOIN dim_region dr ON dr.region_id = fed.region_id
-    WHERE dt.hour BETWEEN 17 AND 21
+    WHERE EXTRACT(HOUR FROM dt.ts AT TIME ZONE dr.timezone) BETWEEN 17 AND 21
 ),
 avg_peak AS (
     SELECT

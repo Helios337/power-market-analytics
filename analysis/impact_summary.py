@@ -1,8 +1,8 @@
 """
 Compute one concrete, data-backed talking point from the warehouse.
 
-The insight compares peak-hour (17:00-21:00 UTC) prices against off-peak
-(00:00-06:00 UTC) prices in ERCOT and reports the percentage premium.
+The insight compares peak-hour (17:00-21:00) prices against off-peak (00:00-06:00)
+prices in ERCOT and reports the percentage premium. The hours are local time.
 """
 from __future__ import annotations
 
@@ -19,13 +19,19 @@ def compute_peak_premium(region_code: str = "ERCO") -> dict[str, float]:
     """Return peak and off-peak average prices plus the percentage premium."""
     engine = get_engine()
     sql = """
+        WITH prices AS (
+            SELECT
+                fed.price_musd_mwh AS price,
+                EXTRACT(HOUR FROM dt.ts AT TIME ZONE dr.timezone) AS local_hour
+            FROM fact_energy_demand fed
+            JOIN dim_time dt ON dt.time_id = fed.time_id
+            JOIN dim_region dr ON dr.region_id = fed.region_id
+            WHERE dr.region_code = :region_code
+        )
         SELECT
-            ROUND(AVG(fed.price_musd_mwh) FILTER (WHERE dt.hour BETWEEN 17 AND 21)::numeric, 2) AS peak_price,
-            ROUND(AVG(fed.price_musd_mwh) FILTER (WHERE dt.hour BETWEEN 0 AND 6)::numeric, 2) AS off_peak_price
-        FROM fact_energy_demand fed
-        JOIN dim_time dt ON dt.time_id = fed.time_id
-        JOIN dim_region dr ON dr.region_id = fed.region_id
-        WHERE dr.region_code = :region_code
+            ROUND(AVG(price) FILTER (WHERE local_hour BETWEEN 17 AND 21)::numeric, 2) AS peak_price,
+            ROUND(AVG(price) FILTER (WHERE local_hour BETWEEN 0 AND 6)::numeric, 2) AS off_peak_price
+        FROM prices
     """
     with engine.connect() as conn:
         row = conn.execute(text(sql), {"region_code": region_code}).fetchone()
@@ -44,8 +50,8 @@ def compute_peak_premium(region_code: str = "ERCO") -> dict[str, float]:
 def print_summary() -> None:
     result = compute_peak_premium("ERCO")
     print(
-        f"[FINDING 1] ERCOT peak-hour prices (17:00-21:00 UTC) averaged "
-        f"${result['peak_price']:.2f}/MWh vs off-peak (00:00-06:00 UTC) "
+        f"[FINDING 1] ERCOT peak-hour prices (17:00-21:00 local time) averaged "
+        f"${result['peak_price']:.2f}/MWh vs off-peak (00:00-06:00) "
         f"${result['off_peak_price']:.2f}/MWh -- a {result['premium_pct']:.1f}% premium."
     )
 

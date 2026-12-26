@@ -7,8 +7,8 @@ BEGIN;
 -- ---------------------------------------------------------------------------
 -- Dimension: time
 -- Grain: one row per UTC hour.
--- All calendar attributes are derived from UTC. Analysts requiring BA-local
--- hours should join to dim_region and use ts AT TIME ZONE timezone.
+-- All calendar attributes are derived from UTC. For the local hour of a region, join
+-- dim_region and use ts AT TIME ZONE timezone, as queries/q03_top_regions.sql does.
 -- ---------------------------------------------------------------------------
 DROP TABLE IF EXISTS fact_generation_mix CASCADE;
 DROP TABLE IF EXISTS fact_energy_demand CASCADE;
